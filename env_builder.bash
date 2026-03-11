@@ -1,5 +1,4 @@
 #!/bin/bash
-
 set -euo pipefail
 
 # ------------------------------------------------------------------------------
@@ -7,11 +6,10 @@ set -euo pipefail
 # ------------------------------------------------------------------------------
 
 check_count_args() {
-  local args=("$@")
   local error="ERROR: script takes 3 args (files) [TEMPLATE] [INPUT] [OUTPUT]\n\targs:"
 
-  if [[ "${#args[@]}" -ne 3 ]]; then
-    for arg in "${args[@]}"; do
+  if [[ "${#}" -ne 3 ]]; then
+    for arg in "$@"; do
       error="${error} ${arg}"
     done
     echo -e "$error" >&2
@@ -66,10 +64,9 @@ is_writable() {
 }
 
 check_args() {
-  local args=("$@")
   local counter_error=0
 
-  if ! check_count_args "${args[@]}"; then
+  if ! check_count_args "$@"; then
     return 1
   fi
 
@@ -92,8 +89,40 @@ check_args() {
   return 0
 }
 
-load_env_template() {
+find_unknown_vars() {
+  local file_var="$1"
+  local -n vars_ref="$2"
 
+  while IFS= read -r key; do
+    vars_ref["$key"]=1
+  done < <(grep -oP '\$\{\K[^}]+' "$file_var" | sort -u)
+}
+
+find_value_vars() {
+  local file_var="$1"
+  local -n vars_ref="$2"
+
+  while IFS='=' read -r name value; do
+    # Проверка, есть ли переменная в ассоциативном массиве
+    if [[ -n "${vars_ref["$name"]}" ]]; then
+      vars_ref["$name"]="$value"
+    fi
+  done < <(grep '^[^#]' "$file_var")
+}
+
+write_vars() {
+  local template_file_var="$1"
+  local output_file_var="$2"
+  local -n vars_ref="$3"
+
+  : >"$output_file_var"
+
+  while IFS= read -r line; do
+    for key in "${!vars_ref[@]}"; do
+      line=$(echo "$line" | sed "s|\${$key}|${vars_ref[$key]}|g")
+    done
+    echo "$line" >>"$output_file_var"
+  done <"$template_file_var"
 }
 
 # ------------------------------------------------------------------------------
@@ -106,6 +135,12 @@ main() {
   fi
 
   echo "All checks passed."
+
+  local -A lines
+  find_unknown_vars "$1" lines
+  find_value_vars "$2" lines
+  write_vars "$1" "$3" lines
+
 }
 
 main "$@"
