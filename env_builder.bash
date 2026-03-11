@@ -1,84 +1,83 @@
 #!/bin/bash
 set -euo pipefail
 
-# ------------------------------------------------------------------------------
-# Argument Validate
-# ------------------------------------------------------------------------------
+# ==============================================================================
+# MODULE: LOGGING
+# ==============================================================================
 
-check_count_args() {
-  local error="ERROR: script takes 3 args (files) [TEMPLATE] [INPUT] [OUTPUT]\n\targs:"
+log::error() {
+  echo "[ERROR] $*" >&2
+  return 0
+}
 
-  if [[ "${#}" -ne 3 ]]; then
+log::warn() {
+  echo "[WARN] $*" >&2
+  return 0
+}
+
+log::info() {
+  echo "[INFO] $*" >&2
+  return 0
+}
+
+log::debug() {
+  [[ "${LOG_LEVEL:-INFO}" == "DEBUG" ]] && echo "[DEBUG] $*" >&2
+  return 0
+}
+
+# ==============================================================================
+# MODULE: VALIDATION
+# ==============================================================================
+
+validation::check_count_args() {
+  local error="script takes 2 args (files) <TEMPLATE> <INPUT>"
+
+  if [[ "${#}" -eq 0 ]]; then
+    error="${error} provide the args"
+    log::error "$error"
+    return 1
+  elif [[ "${#}" -ne 2 ]]; then
+    error="${error} targs:"
+
     for arg in "$@"; do
       error="${error} ${arg}"
     done
-    echo -e "$error" >&2
+    log::error "$error"
     return 1
   fi
 
   return 0
 }
 
-is_readable() {
+validation::is_readable() {
   local target="$1"
 
   if [[ ! -e "$target" ]]; then
-    echo "ERROR: ${target} does not exist." >&2
+    log::error "${target} does not exist."
     return 1
   elif [[ ! -f "$target" ]]; then
-    echo "ERROR: ${target} is not a file." >&2
+    log::error "${target} is not a file."
     return 1
   elif [[ ! -r "$target" ]]; then
-    echo "ERROR: ${target} has no read access." >&2
+    log::error "${target} has no read access."
     return 1
   fi
 
   return 0
 }
 
-is_writable() {
-  local target="$1"
-  local dir=$(dirname "$target")
-
-  if [[ -e "$target" ]]; then
-    if [[ ! -f "$target" ]]; then
-      echo "ERROR: ${target} is not a file." >&2
-      return 1
-    elif [[ ! -w "$target" ]]; then
-      echo "ERROR: ${target} has no write access." >&2
-      return 1
-    fi
-  fi
-
-  if [[ ! -d "$dir" ]]; then
-    echo "ERROR: Directory '$dir' does not exist." >&2
-    return 1
-  fi
-
-  if [[ ! -w "$dir" ]]; then
-    echo "ERROR: No write permission in directory '$dir'." >&2
-    return 1
-  fi
-
-  return 0
-}
-
-check_args() {
+validation::check_args() {
   local counter_error=0
 
-  if ! check_count_args "$@"; then
+  if ! validation::check_count_args "$@"; then
     return 1
   fi
 
-  if ! is_readable "$1"; then
+  if ! validation::is_readable "$1"; then
     ((++counter_error))
   fi
 
-  if ! is_readable "$2"; then
-    ((++counter_error))
-  fi
-
-  if ! is_writable "$3"; then
+  if ! validation::is_readable "$2"; then
     ((++counter_error))
   fi
 
@@ -89,58 +88,114 @@ check_args() {
   return 0
 }
 
-find_unknown_vars() {
-  local file_var="$1"
-  local -n vars_ref="$2"
+# ==============================================================================
+# MODULE: VARIABLE HANDLER
+# ==============================================================================
 
-  while IFS= read -r key; do
-    vars_ref["$key"]=1
-  done < <(grep -oP '\$\{\K[^}]+' "$file_var" | sort -u)
-}
+variable_handler::find_unknown_vars() {
+  local file_var_ref="$1"
+  local -n vars_name_ref="$2"
 
-find_value_vars() {
-  local file_var="$1"
-  local -n vars_ref="$2"
-
-  while IFS='=' read -r name value; do
-    # Проверка, есть ли переменная в ассоциативном массиве
-    if [[ -n "${vars_ref["$name"]}" ]]; then
-      vars_ref["$name"]="$value"
+  while IFS= read -r name; do
+    if [[ -n "$name" ]]; then
+      # local count=$(grep -o "\${$name}" "$file_var_ref" 2>/dev/null | wc -l)
+      vars_name_ref+=("$name")
     fi
-  done < <(grep '^[^#]' "$file_var")
+  done < <(grep -oP '\$\{\K[^}]+' "$file_var_ref" 2>/dev/null | sort -u) || true
+
+  return 0
 }
 
-write_vars() {
-  local template_file_var="$1"
-  local output_file_var="$2"
-  local -n vars_ref="$3"
+variable_handler::check_var_values() {
+  local -n vars_names_ref="$1"
+  local -n vars_values_ref="$2"
+  local template_file="$3"
 
-  : >"$output_file_var"
+  for name in "${vars_names_ref[@]}"; do
+    if [[ ! -v vars_values_ref["$name"] ]]; then
+      log::warn "${name} variable is missing from the ${template_file} file."
+    fi
+  done
 
-  while IFS= read -r line; do
+  return 0
+}
+
+variable_handler::find_value_vars() {
+  local file_var_ref="$1"
+  local -n vars_name_ref="$2"
+  local -n vars_value_ref="$3"
+
+  local pattern=$(
+    IFS=\|
+    echo "${vars_name_ref[*]}"
+  )
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+
+    local key="${line%%=*}"
+    local value="${line#*=}"
+
+    if [[ ! "$key" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+      log::warn "Invalid key '$key' at line $line_num"
+    fi
+
+    if [[ ! -v vars_value_ref["$key"] ]]; then
+      vars_value_ref["$key"]="$value"
+      # echo "${key}: ${value}"
+    fi
+  done < <(grep -E "$pattern" "$file_var_ref")
+
+  variable_handler::check_var_values vars_name_ref vars_value_ref "$file_var_ref"
+
+  return 0
+}
+
+variable_handler::write_vars() {
+  local template_file="$1"
+  local -n vars_ref="$2"
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
     for key in "${!vars_ref[@]}"; do
-      line=$(echo "$line" | sed "s|\${$key}|${vars_ref[$key]}|g")
+      local value="${vars_ref[$key]}"
+      value="${value//\\/\\\\}"
+      line="${line//\$\{$key\}/$value}"
     done
-    echo "$line" >>"$output_file_var"
-  done <"$template_file_var"
+    printf '%s\n' "$line"
+  done <"$template_file"
+
+  return 0
 }
 
-# ------------------------------------------------------------------------------
-# Main Execution
-# ------------------------------------------------------------------------------
+# ==============================================================================
+# MAIN ENTRY POINT
+# ==============================================================================
 
 main() {
-  if ! check_args "$@"; then
+  if ! validation::check_args "$@"; then
     exit 1
   fi
 
-  echo "All checks passed."
+  local -a vars_names
+  local -A vars_value
 
-  local -A lines
-  find_unknown_vars "$1" lines
-  find_value_vars "$2" lines
-  write_vars "$1" "$3" lines
+  if ! variable_handler::find_unknown_vars "$1" vars_names; then
+    exit 1
+  else
+    declare -r vars_names
+  fi
 
+  if ! variable_handler::find_value_vars "$2" vars_names vars_value; then
+    exit 1
+  else
+    declare -r vars_value
+  fi
+
+  if ! variable_handler::write_vars "$1" vars_value; then
+    exit 1
+  fi
+
+  exit 0
 }
 
 main "$@"
